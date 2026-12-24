@@ -3,6 +3,7 @@ pydantic>=2.7.0,<3.0.0
 pydantic-settings>=2.2.0,<3.0.0
 python-dotenv>=1.0.1,<2.0.0
 click>=8.1.7,<9.0.0
+runpod>=1.7.0,<2.0.0
 
 # HTTP & Parsing
 httpx>=0.27.0,<1.0.0

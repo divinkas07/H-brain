@@ -142,5 +142,13 @@ def serve(host: str, port: Optional[int]) -> None:
         server.server_close()
 
 
+@cli.command("runpod")
+def runpod_cmd() -> None:
+    """Start the Runpod queue-based serverless worker."""
+    from app.runpod_handler import start_runpod_serverless
+
+    start_runpod_serverless()
+
+
 if __name__ == "__main__":
     cli()
