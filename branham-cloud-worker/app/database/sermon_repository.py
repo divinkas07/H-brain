@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
+from app.database.supabase_client import execute_with_retry
 from app.discovery.sermon_parser import DiscoveredSermon
 
 
@@ -36,8 +37,8 @@ class SermonRepository:
         elif existing.get("ingestion_status") in ("discovered", "permission_required"):
             payload["ingestion_status"] = initial_status
 
-        resp = (
-            self._client.table(self._table)
+        resp = execute_with_retry(
+            lambda: self._client.table(self._table)
             .upsert(payload, on_conflict="sermon_code")
             .execute()
         )
@@ -46,8 +47,8 @@ class SermonRepository:
 
     def get_by_code(self, sermon_code: str) -> Optional[Dict[str, Any]]:
         """Fetch a single sermon row by sermon_code."""
-        resp = (
-            self._client.table(self._table)
+        resp = execute_with_retry(
+            lambda: self._client.table(self._table)
             .select("*")
             .eq("sermon_code", sermon_code)
             .limit(1)
@@ -103,8 +104,8 @@ class SermonRepository:
         if processing_time_ms is not None:
             payload["processing_time_ms"] = processing_time_ms
 
-        resp = (
-            self._client.table(self._table)
+        resp = execute_with_retry(
+            lambda: self._client.table(self._table)
             .update(payload)
             .eq("id", sermon_id)
             .execute()

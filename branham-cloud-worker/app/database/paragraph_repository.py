@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, List, Sequence
 
+from app.database.supabase_client import execute_with_retry
+
 
 @dataclass(frozen=True)
 class ParagraphRecord:
@@ -47,10 +49,11 @@ class ParagraphRepository:
         rows = [r.to_row() for r in records]
         for start in range(0, len(rows), batch_size):
             chunk = rows[start : start + batch_size]
-            self._client.table(self._table).upsert(
-                chunk,
-                on_conflict="sermon_id,page_number,paragraph_number",
-            ).execute()
+            execute_with_retry(
+                lambda c=chunk: self._client.table(self._table)
+                .upsert(c, on_conflict="sermon_id,page_number,paragraph_number")
+                .execute()
+            )
             total_upserted += len(chunk)
         return total_upserted
 
