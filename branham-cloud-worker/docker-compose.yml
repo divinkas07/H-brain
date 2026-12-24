@@ -1,0 +1,11 @@
+services:
+  branham-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    environment:
+      - TEMP_DIR=/tmp/branham
+    restart: on-failure
+    command: ["status"]

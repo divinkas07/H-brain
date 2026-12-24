@@ -1,0 +1,71 @@
+"""Repository for upserting and verifying public.sermon_paragraphs."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Dict, List, Sequence
+
+
+@dataclass(frozen=True)
+class ParagraphRecord:
+    """Database payload for a single vectorized sermon paragraph."""
+
+    sermon_id: int
+    page_number: int
+    paragraph_number: int
+    paragraph_text: str
+    embedding: List[float]
+
+    def to_row(self) -> Dict[str, Any]:
+        """Convert to Supabase/PostgREST insert dictionary."""
+        return {
+            "sermon_id": self.sermon_id,
+            "page_number": self.page_number,
+            "paragraph_number": self.paragraph_number,
+            "paragraph_text": self.paragraph_text,
+            "embedding": self.embedding,
+        }
+
+
+class ParagraphRepository:
+    """Manages idempotent upserts and integrity checks on sermon_paragraphs."""
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+        self._table = "sermon_paragraphs"
+
+    def upsert_batch(
+        self,
+        records: Sequence[ParagraphRecord],
+        batch_size: int = 50,
+    ) -> int:
+        """Upsert paragraph records in batches using unique (sermon_id, page_number, paragraph_number)."""
+        if not records:
+            return 0
+
+        total_upserted = 0
+        rows = [r.to_row() for r in records]
+        for start in range(0, len(rows), batch_size):
+            chunk = rows[start : start + batch_size]
+            self._client.table(self._table).upsert(
+                chunk,
+                on_conflict="sermon_id,page_number,paragraph_number",
+            ).execute()
+            total_upserted += len(chunk)
+        return total_upserted
+
+    def delete_for_sermon(self, sermon_id: int) -> None:
+        """Delete existing paragraphs for a sermon before clean re-indexing."""
+        self._client.table(self._table).delete().eq("sermon_id", sermon_id).execute()
+
+    def count_for_sermon(self, sermon_id: int) -> int:
+        """Return the number of stored paragraphs for a sermon."""
+        resp = (
+            self._client.table(self._table)
+            .select("id", count="exact")
+            .eq("sermon_id", sermon_id)
+            .execute()
+        )
+        if getattr(resp, "count", None) is not None:
+            return int(resp.count)
+        return len(resp.data or [])
