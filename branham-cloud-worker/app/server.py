@@ -120,18 +120,50 @@ def _make_handler(state: WorkerServerState) -> type[BaseHTTPRequestHandler]:
 
             if parsed.path in ("/", "/status"):
                 job_info = state.snapshot()
+                config_info = {
+                    "embedding_provider": state.settings.EMBEDDING_PROVIDER,
+                    "embedding_model": state.settings.active_embedding_model,
+                    "embedding_dimension": state.settings.active_embedding_dimension,
+                    "embedding_batch_size": state.settings.EMBEDDING_BATCH_SIZE,
+                    "gemini_api_key_configured": bool(state.settings.GEMINI_API_KEY.strip()),
+                    "source_permission_confirmed": state.settings.SOURCE_PERMISSION_CONFIRMED,
+                    "worker_concurrency": state.settings.WORKER_CONCURRENCY,
+                    "max_retries": state.settings.MAX_RETRIES,
+                }
                 try:
                     _, sermon_repo = state.manager_factory()
                     summary = sermon_repo.get_status_summary()
                     self._send_json(
                         HTTPStatus.OK,
-                        {"status": "ok", "pipeline": summary, "worker": job_info},
+                        {
+                            "status": "ok",
+                            "pipeline": summary,
+                            "worker": job_info,
+                            "config": config_info,
+                        },
                     )
                 except Exception as exc:
                     self._send_json(
                         HTTPStatus.SERVICE_UNAVAILABLE,
-                        {"status": "degraded", "error": str(exc), "worker": job_info},
+                        {
+                            "status": "degraded",
+                            "error": str(exc),
+                            "worker": job_info,
+                            "config": config_info,
+                        },
                     )
+                return
+
+            if parsed.path == "/sermons":
+                query = parse_qs(parsed.query)
+                status_filter = query.get("status", [None])[0]
+                limit = int(query.get("limit", [25])[0])
+                try:
+                    _, sermon_repo = state.manager_factory()
+                    rows = sermon_repo.list_recent(status=status_filter, limit=limit)
+                    self._send_json(HTTPStatus.OK, {"sermons": rows, "count": len(rows)})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})

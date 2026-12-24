@@ -113,6 +113,28 @@ class SermonRepository:
         rows = resp.data or []
         return rows[0] if rows else payload
 
+    def list_recent(
+        self,
+        status: Optional[str] = None,
+        limit: int = 25,
+    ) -> List[Dict[str, Any]]:
+        """Fetch recent sermons ordered by updated_at desc, optionally filtered by status."""
+        def _run() -> Any:
+            query = (
+                self._client.table(self._table)
+                .select(
+                    "id,sermon_code,title,ingestion_status,total_pages,total_paragraphs,retry_count,processing_time_ms,last_error,updated_at"
+                )
+                .order("updated_at", desc=True)
+                .limit(max(1, min(limit, 100)))
+            )
+            if status:
+                query = query.eq("ingestion_status", status)
+            return query.execute()
+
+        resp = execute_with_retry(_run)
+        return list(resp.data or [])
+
     def get_status_summary(self) -> Dict[str, Any]:
         """Compute aggregate counts and average processing time across all sermons."""
         resp = (
