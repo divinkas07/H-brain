@@ -14,7 +14,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --upgrade pip && pip install -r requirements.txt
+# Install CPU-only PyTorch first to avoid downloading ~3 GB of unused CUDA wheels
+RUN pip install --upgrade pip \
+    && pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu \
+    && pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 COPY migrations ./migrations
@@ -26,5 +29,7 @@ RUN useradd --create-home --shell /bin/bash worker \
 
 USER worker
 
+EXPOSE 10000
+
 ENTRYPOINT ["python", "-m", "app.main"]
-CMD ["status"]
+CMD ["serve"]

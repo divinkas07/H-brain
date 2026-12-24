@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 
-import fitz  # PyMuPDF
+import pymupdf
 
 from app.processing.paragraph_parser import ExtractedParagraph, split_blocks_into_paragraphs
 
@@ -33,7 +33,7 @@ def extract_paragraphs_from_pdf(pdf_path: Path) -> PdfExtractionResult:
     Does not fabricate paragraphs when the PDF is image-only or malformed.
     """
     try:
-        doc = fitz.open(str(pdf_path))
+        doc = pymupdf.open(str(pdf_path))
     except Exception as exc:
         raise PdfExtractionError(f"Unable to open PDF {pdf_path.name}: {exc}") from exc
 

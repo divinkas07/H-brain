@@ -11,7 +11,7 @@ def test_cli_help_lists_all_required_commands() -> None:
     runner = CliRunner()
     result = runner.invoke(cli, ["--help"])
     assert result.exit_code == 0
-    for cmd in ("discover", "status", "ingest", "retry-failed", "reindex"):
+    for cmd in ("discover", "status", "ingest", "retry-failed", "reindex", "serve"):
         assert cmd in result.output
 
 

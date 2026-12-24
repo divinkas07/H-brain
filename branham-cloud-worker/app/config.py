@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import json
 from functools import lru_cache
 from pathlib import Path
-from typing import List
+from typing import Annotated, List
 
-from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, ValidationInfo, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+_DEFAULT_SOURCE_DOMAINS = ["branham.org", "legacy.branham.org"]
+_DEFAULT_PDF_DOMAINS = [
+    "d2w09gj4mqt5u.cloudfront.net",
+    "branham.org",
+    "legacy.branham.org",
+]
 
 
 class Settings(BaseSettings):
@@ -40,15 +48,11 @@ class Settings(BaseSettings):
 
     # Discovery & Fetcher
     CATALOGUE_URL: str = Field(default="https://branham.org/en/MessageAudio/a")
-    ALLOWED_SOURCE_DOMAINS: List[str] = Field(
-        default_factory=lambda: ["branham.org", "legacy.branham.org"]
+    ALLOWED_SOURCE_DOMAINS: Annotated[List[str], NoDecode] = Field(
+        default_factory=lambda: list(_DEFAULT_SOURCE_DOMAINS)
     )
-    ALLOWED_PDF_DOMAINS: List[str] = Field(
-        default_factory=lambda: [
-            "d2w09gj4mqt5u.cloudfront.net",
-            "branham.org",
-            "legacy.branham.org",
-        ]
+    ALLOWED_PDF_DOMAINS: Annotated[List[str], NoDecode] = Field(
+        default_factory=lambda: list(_DEFAULT_PDF_DOMAINS)
     )
     MAX_PDF_SIZE_BYTES: int = Field(default=52_428_800, ge=1024)  # 50 MiB
     RATE_LIMIT_DELAY_SECONDS: float = Field(default=1.0, ge=0.0, le=60.0)
@@ -56,15 +60,34 @@ class Settings(BaseSettings):
         default="BranhamCloudIngestionWorker/1.0 (+https://branham.org)"
     )
     LOG_LEVEL: str = Field(default="INFO")
+    PORT: int = Field(default=10000, ge=1, le=65535)
+    WORKER_API_KEY: str = Field(default="")
 
     @field_validator("ALLOWED_SOURCE_DOMAINS", "ALLOWED_PDF_DOMAINS", mode="before")
     @classmethod
-    def _parse_csv_domains(cls, value: object) -> List[str]:
+    def _parse_csv_domains(cls, value: object, info: ValidationInfo) -> List[str]:
+        default_domains = (
+            list(_DEFAULT_SOURCE_DOMAINS)
+            if info.field_name == "ALLOWED_SOURCE_DOMAINS"
+            else list(_DEFAULT_PDF_DOMAINS)
+        )
         if isinstance(value, str):
-            return [d.strip().lower() for d in value.split(",") if d.strip()]
-        if isinstance(value, list):
+            stripped = value.strip()
+            if not stripped:
+                return default_domains
+            if stripped.startswith("["):
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, list):
+                        items = [str(d).strip().lower() for d in parsed if str(d).strip()]
+                        return items or default_domains
+                except json.JSONDecodeError:
+                    pass
+            items = [d.strip().lower() for d in stripped.split(",") if d.strip()]
+            return items or default_domains
+        if isinstance(value, (list, tuple, set)):
             return [str(d).strip().lower() for d in value if str(d).strip()]
-        return []
+        return default_domains
 
     @field_validator("TEMP_DIR", mode="before")
     @classmethod

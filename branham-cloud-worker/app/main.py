@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 from typing import Optional
 
 import click
@@ -15,6 +17,9 @@ from app.database.supabase_client import get_supabase_client
 from app.fetcher.pdf_fetcher import PermissionDeniedError
 from app.monitoring.logger import configure_logging
 from app.orchestrator.ingestion_manager import IngestionManager
+from app.server import create_http_server
+
+logger = logging.getLogger(__name__)
 
 
 def _build_manager() -> tuple[IngestionManager, SermonRepository]:
@@ -91,6 +96,29 @@ def reindex(sermon_code: str) -> None:
     except (PermissionDeniedError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps(metrics.to_dict(), indent=2))
+
+
+@cli.command()
+@click.option("--host", default="0.0.0.0", show_default=True, help="Bind address.")
+@click.option("--port", type=int, default=None, help="Port to listen on (defaults to $PORT or 10000).")
+def serve(host: str, port: Optional[int]) -> None:
+    """Run an HTTP server for Render/cloud Web Service health checks and job triggers."""
+    settings = get_settings()
+    configure_logging(settings.LOG_LEVEL)
+    bind_port = port if port is not None else int(os.environ.get("PORT", settings.PORT))
+    server = create_http_server(
+        host=host,
+        port=bind_port,
+        settings=settings,
+        manager_factory=_build_manager,
+    )
+    logger.info("Starting worker HTTP server on %s:%s", host, bind_port)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":

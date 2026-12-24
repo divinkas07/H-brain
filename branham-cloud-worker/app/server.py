@@ -1,0 +1,216 @@
+"""Lightweight HTTP server for Render/cloud Web Service health checks & triggers."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import threading
+from datetime import datetime, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Optional
+from urllib.parse import parse_qs, urlparse
+
+from app.config import Settings
+from app.database.sermon_repository import SermonRepository
+from app.orchestrator.ingestion_manager import IngestionManager
+
+logger = logging.getLogger(__name__)
+
+ManagerFactory = Callable[[], tuple[IngestionManager, SermonRepository]]
+
+
+class WorkerServerState:
+    """Thread-safe state tracking the active or last background ingestion job."""
+
+    def __init__(self, settings: Settings, manager_factory: ManagerFactory) -> None:
+        self.settings = settings
+        self.manager_factory = manager_factory
+        self._lock = threading.Lock()
+        self.running_job: Optional[str] = None
+        self.last_job: Optional[dict[str, Any]] = None
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "running_job": self.running_job,
+                "last_job": self.last_job,
+            }
+
+    def start_job(self, job_name: str, runner: Callable[[IngestionManager], Any]) -> bool:
+        """Start a background job if none is currently running."""
+        with self._lock:
+            if self.running_job is not None:
+                return False
+            self.running_job = job_name
+
+        def _worker() -> None:
+            started_at = datetime.now(timezone.utc).isoformat()
+            result_payload: dict[str, Any] = {
+                "job": job_name,
+                "started_at": started_at,
+            }
+            try:
+                manager, _ = self.manager_factory()
+                output = runner(manager)
+                if hasattr(output, "to_dict"):
+                    output = output.to_dict()
+                result_payload["status"] = "completed"
+                result_payload["result"] = output
+            except Exception as exc:
+                logger.exception("Background job %s failed: %s", job_name, exc)
+                result_payload["status"] = "failed"
+                result_payload["error"] = str(exc)
+            finally:
+                result_payload["finished_at"] = datetime.now(timezone.utc).isoformat()
+                with self._lock:
+                    self.last_job = result_payload
+                    self.running_job = None
+
+        thread = threading.Thread(target=_worker, name=f"worker-{job_name}", daemon=True)
+        thread.start()
+        return True
+
+
+def _make_handler(state: WorkerServerState) -> type[BaseHTTPRequestHandler]:
+    class WorkerRequestHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            logger.info("http %s - %s", self.address_string(), format % args)
+
+        def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _is_authorized(self) -> bool:
+            api_key = state.settings.WORKER_API_KEY.strip()
+            if not api_key:
+                return True
+            auth_header = self.headers.get("Authorization", "")
+            x_api_key = self.headers.get("X-API-Key", "")
+            if x_api_key == api_key:
+                return True
+            if auth_header.startswith("Bearer ") and auth_header[7:].strip() == api_key:
+                return True
+            return False
+
+        def _read_json_body(self) -> dict[str, Any]:
+            content_length = int(self.headers.get("Content-Length", "0") or "0")
+            if content_length <= 0:
+                return {}
+            raw = self.rfile.read(content_length)
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                return parsed if isinstance(parsed, dict) else {}
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return {}
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path == "/health":
+                self._send_json(HTTPStatus.OK, {"status": "ok"})
+                return
+
+            if parsed.path in ("/", "/status"):
+                job_info = state.snapshot()
+                try:
+                    _, sermon_repo = state.manager_factory()
+                    summary = sermon_repo.get_status_summary()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"status": "ok", "pipeline": summary, "worker": job_info},
+                    )
+                except Exception as exc:
+                    self._send_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        {"status": "degraded", "error": str(exc), "worker": job_info},
+                    )
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._is_authorized():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                return
+
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+            body = self._read_json_body()
+
+            if parsed.path == "/discover":
+                catalogue_url = body.get("catalogue_url") or (query.get("catalogue_url", [None])[0])
+                started = state.start_job(
+                    "discover",
+                    lambda m: asyncio.run(m.discover(catalogue_url=catalogue_url)),
+                )
+            elif parsed.path == "/ingest":
+                limit_raw = body.get("limit") if "limit" in body else query.get("limit", [None])[0]
+                ingest_all = bool(body.get("all")) or (
+                    query.get("all", ["false"])[0].lower() in ("1", "true", "yes")
+                )
+                limit = int(limit_raw) if limit_raw is not None else None
+                if not ingest_all and limit is None:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "Specify either limit or all=true."},
+                    )
+                    return
+                effective_limit = None if ingest_all else limit
+                started = state.start_job(
+                    "ingest",
+                    lambda m: asyncio.run(m.ingest_pending(limit=effective_limit)),
+                )
+            elif parsed.path == "/retry-failed":
+                limit_raw = body.get("limit") if "limit" in body else query.get("limit", [None])[0]
+                limit = int(limit_raw) if limit_raw is not None else None
+                started = state.start_job(
+                    "retry-failed",
+                    lambda m: asyncio.run(m.retry_failed(limit=limit)),
+                )
+            elif parsed.path == "/reindex":
+                sermon_code = body.get("sermon_code") or (query.get("sermon_code", [None])[0])
+                if not sermon_code:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "sermon_code is required."},
+                    )
+                    return
+                started = state.start_job(
+                    f"reindex:{sermon_code}",
+                    lambda m: asyncio.run(m.reindex_sermon(sermon_code=str(sermon_code))),
+                )
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                return
+
+            if not started:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {"error": "Another job is already running.", "worker": state.snapshot()},
+                )
+                return
+
+            self._send_json(
+                HTTPStatus.ACCEPTED,
+                {"status": "started", "worker": state.snapshot()},
+            )
+
+    return WorkerRequestHandler
+
+
+def create_http_server(
+    host: str,
+    port: int,
+    settings: Settings,
+    manager_factory: ManagerFactory,
+) -> ThreadingHTTPServer:
+    """Create a configured ThreadingHTTPServer bound to host:port."""
+    state = WorkerServerState(settings=settings, manager_factory=manager_factory)
+    return ThreadingHTTPServer((host, port), _make_handler(state))
