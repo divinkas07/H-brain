@@ -17,6 +17,7 @@ from app.database.supabase_client import get_supabase_client
 from app.fetcher.pdf_fetcher import PermissionDeniedError
 from app.monitoring.logger import configure_logging
 from app.orchestrator.ingestion_manager import IngestionManager
+from app.processing.embedding_engine import EmbeddingEngine
 from app.server import create_http_server
 
 logger = logging.getLogger(__name__)
@@ -96,6 +97,26 @@ def reindex(sermon_code: str) -> None:
     except (PermissionDeniedError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps(metrics.to_dict(), indent=2))
+
+
+@cli.command()
+@click.option("--query", "-q", required=True, help="Search query text.")
+@click.option("--limit", type=int, default=5, show_default=True, help="Max results.")
+@click.option("--threshold", type=float, default=0.5, show_default=True, help="Similarity threshold.")
+def search(query: str, limit: int, threshold: float) -> None:
+    """Semantic search across indexed sermon paragraphs using Gemini query embeddings."""
+    settings = get_settings()
+    configure_logging(settings.LOG_LEVEL)
+    client = get_supabase_client(settings)
+    paragraph_repo = ParagraphRepository(client)
+    embedder = EmbeddingEngine(settings)
+    query_vec = embedder.embed_query(query)
+    matches = paragraph_repo.search_similar(
+        query_vec,
+        match_threshold=threshold,
+        match_count=limit,
+    )
+    click.echo(json.dumps({"query": query, "count": len(matches), "matches": matches}, indent=2))
 
 
 @cli.command()

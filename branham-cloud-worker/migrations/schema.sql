@@ -59,14 +59,14 @@ create trigger sermons_set_updated_at
   for each row
   execute function public.set_updated_at();
 
--- 4. Sermon paragraphs table (384 dimensions for all-MiniLM-L6-v2)
+-- 4. Sermon paragraphs table (768 dimensions for gemini-embedding-001)
 create table if not exists public.sermon_paragraphs (
   id bigint generated always as identity primary key,
   sermon_id bigint not null references public.sermons(id) on delete cascade,
   page_number integer not null check (page_number >= 1),
   paragraph_number integer not null check (paragraph_number >= 1),
   paragraph_text text not null,
-  embedding extensions.vector(384) not null,
+  embedding extensions.vector(768) not null,
   created_at timestamptz not null default now(),
   unique (sermon_id, page_number, paragraph_number)
 );
@@ -102,7 +102,7 @@ create policy "Allow public read access on sermon_paragraphs"
 
 -- 6. Semantic search RPC
 create or replace function public.match_sermon_paragraphs(
-  query_embedding extensions.vector(384),
+  query_embedding extensions.vector(768),
   match_threshold float default 0.5,
   match_count int default 10,
   filter_language text default null,

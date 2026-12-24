@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 from app.database.supabase_client import execute_with_retry
 
@@ -72,3 +72,25 @@ class ParagraphRepository:
         if getattr(resp, "count", None) is not None:
             return int(resp.count)
         return len(resp.data or [])
+
+    def search_similar(
+        self,
+        query_embedding: Sequence[float],
+        *,
+        match_threshold: float = 0.5,
+        match_count: int = 10,
+        filter_language: Optional[str] = None,
+        filter_sermon_code: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Query similar paragraphs via the Supabase match_sermon_paragraphs RPC."""
+        params: Dict[str, Any] = {
+            "query_embedding": list(query_embedding),
+            "match_threshold": match_threshold,
+            "match_count": match_count,
+            "filter_language": filter_language,
+            "filter_sermon_code": filter_sermon_code,
+        }
+        resp = execute_with_retry(
+            lambda: self._client.rpc("match_sermon_paragraphs", params).execute()
+        )
+        return list(resp.data or [])

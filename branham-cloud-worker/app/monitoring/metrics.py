@@ -20,6 +20,8 @@ class PipelineMetrics:
     total_pages_extracted: int = 0
     total_paragraphs_extracted: int = 0
     total_embeddings_generated: int = 0
+    total_input_tokens: int = 0
+    estimated_cost_usd: float = 0.0
     total_processing_time_ms: int = 0
     processed_count_for_avg: int = 0
     last_error: Optional[str] = None
@@ -32,13 +34,24 @@ class PipelineMetrics:
             return 0.0
         return round(self.total_processing_time_ms / self.processed_count_for_avg, 2)
 
-    def record_success(self, pages: int, paragraphs: int, embeddings: int, elapsed_ms: int) -> None:
+    def record_success(
+        self,
+        pages: int,
+        paragraphs: int,
+        embeddings: int,
+        elapsed_ms: int,
+        *,
+        input_tokens: int = 0,
+        estimated_cost_usd: float = 0.0,
+    ) -> None:
         """Record a successfully processed sermon."""
         with self._lock:
             self.sermons_completed += 1
             self.total_pages_extracted += pages
             self.total_paragraphs_extracted += paragraphs
             self.total_embeddings_generated += embeddings
+            self.total_input_tokens += input_tokens
+            self.estimated_cost_usd = round(self.estimated_cost_usd + estimated_cost_usd, 8)
             self.total_processing_time_ms += elapsed_ms
             self.processed_count_for_avg += 1
 

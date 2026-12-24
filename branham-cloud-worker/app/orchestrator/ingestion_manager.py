@@ -226,28 +226,52 @@ class IngestionManager:
                 if force_reindex:
                     self._paragraph_repo.delete_for_sermon(sermon_id)
 
-                texts = [p.paragraph_text for p in extraction.paragraphs]
-                embeddings = await asyncio.to_thread(self._embedder.encode_batch, texts)
+                batch_size = max(1, self._settings.EMBEDDING_BATCH_SIZE)
+                total_records = 0
+                sermon_input_tokens = 0
+                sermon_cost_usd = 0.0
 
-                records: List[ParagraphRecord] = [
-                    ParagraphRecord(
-                        sermon_id=sermon_id,
-                        page_number=para.page_number,
-                        paragraph_number=para.paragraph_number,
-                        paragraph_text=para.paragraph_text,
-                        embedding=vec,
+                for start in range(0, len(extraction.paragraphs), batch_size):
+                    para_batch = extraction.paragraphs[start : start + batch_size]
+                    batch_texts = [p.paragraph_text for p in para_batch]
+                    batch_ids = [
+                        f"{sermon_code}:{p.page_number}:{p.paragraph_number}"
+                        for p in para_batch
+                    ]
+
+                    if hasattr(self._embedder, "aembed_documents"):
+                        batch_result = await self._embedder.aembed_documents(
+                            batch_texts, ids=batch_ids
+                        )
+                        vectors = [item.embedding for item in batch_result.items]
+                        sermon_input_tokens += batch_result.total_input_tokens
+                        sermon_cost_usd += batch_result.estimated_cost_usd
+                    else:
+                        vectors = await asyncio.to_thread(
+                            self._embedder.encode_batch, batch_texts
+                        )
+
+                    batch_records: List[ParagraphRecord] = [
+                        ParagraphRecord(
+                            sermon_id=sermon_id,
+                            page_number=para.page_number,
+                            paragraph_number=para.paragraph_number,
+                            paragraph_text=para.paragraph_text,
+                            embedding=vec,
+                        )
+                        for para, vec in zip(para_batch, vectors)
+                    ]
+
+                    # Checkpoint after each successful embedding batch
+                    self._paragraph_repo.upsert_batch(
+                        batch_records, batch_size=len(batch_records)
                     )
-                    for para, vec in zip(extraction.paragraphs, embeddings)
-                ]
-
-                self._paragraph_repo.upsert_batch(
-                    records, batch_size=self._settings.BATCH_SIZE
-                )
+                    total_records += len(batch_records)
 
                 stored_count = self._paragraph_repo.count_for_sermon(sermon_id)
-                if stored_count < len(records):
+                if stored_count < total_records:
                     raise RuntimeError(
-                        f"Integrity check failed for {sermon_code}: expected >= {len(records)} rows, found {stored_count}."
+                        f"Integrity check failed for {sermon_code}: expected >= {total_records} rows, found {stored_count}."
                     )
 
                 elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -255,23 +279,27 @@ class IngestionManager:
                     sermon_id,
                     "completed",
                     total_pages=extraction.total_pages,
-                    total_paragraphs=len(records),
+                    total_paragraphs=total_records,
                     content_hash=streamed.content_hash,
                     processing_time_ms=elapsed_ms,
                     clear_error=True,
                 )
                 self.metrics.record_success(
                     pages=extraction.total_pages,
-                    paragraphs=len(records),
-                    embeddings=len(embeddings),
+                    paragraphs=total_records,
+                    embeddings=total_records,
                     elapsed_ms=elapsed_ms,
+                    input_tokens=sermon_input_tokens,
+                    estimated_cost_usd=sermon_cost_usd,
                 )
                 logger.info(
                     "Sermon ingested successfully",
                     extra={
                         "sermon_code": sermon_code,
                         "pages": extraction.total_pages,
-                        "paragraphs": len(records),
+                        "paragraphs": total_records,
+                        "input_tokens": sermon_input_tokens,
+                        "estimated_cost_usd": round(sermon_cost_usd, 6),
                         "elapsed_ms": elapsed_ms,
                     },
                 )

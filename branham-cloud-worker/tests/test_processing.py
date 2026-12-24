@@ -75,21 +75,62 @@ def test_extract_raises_on_corrupted_pdf(tmp_path: Path) -> None:
         extract_paragraphs_from_pdf(bad_path)
 
 
-class _FakeSentenceModel:
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def encode(self, texts, batch_size=50, normalize_embeddings=True, show_progress_bar=False):
-        self.calls += 1
-        return np.ones((len(texts), 384), dtype=np.float32) / np.sqrt(384)
+import json
+import httpx
+from app.processing.embedding_provider import EmbeddingError
+from app.processing.gemini_embedding_provider import GeminiEmbeddingProvider
 
 
-def test_embedding_engine_generates_384_dim_vectors() -> None:
-    settings = Settings(EMBEDDING_DIMENSION=384, BATCH_SIZE=2)
-    fake_model = _FakeSentenceModel()
-    engine = EmbeddingEngine(settings, model=fake_model)
+def test_gemini_embedding_provider_batch_query_and_retry() -> None:
+    calls = {"batch": 0, "query": 0}
 
-    vectors = engine.encode_batch(["Para one", "Para two", "Para three"])
-    assert len(vectors) == 3
-    assert all(len(v) == 384 for v in vectors)
-    assert fake_model.calls == 1
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(":batchEmbedContents"):
+            calls["batch"] += 1
+            if calls["batch"] == 1:
+                return httpx.Response(429, headers={"Retry-After": "0.01"}, text="rate limited")
+            body = json.loads(request.content.decode("utf-8"))
+            reqs = body["requests"]
+            assert all(r["outputDimensionality"] == 768 for r in reqs)
+            assert all(r["taskType"] == "RETRIEVAL_DOCUMENT" for r in reqs)
+            return httpx.Response(
+                200,
+                json={"embeddings": [{"values": [0.1] * 768} for _ in reqs]},
+            )
+        if request.url.path.endswith(":embedContent"):
+            calls["query"] += 1
+            body = json.loads(request.content.decode("utf-8"))
+            assert body["taskType"] == "RETRIEVAL_QUERY"
+            assert body["outputDimensionality"] == 768
+            return httpx.Response(200, json={"embedding": {"values": [0.2] * 768}})
+        return httpx.Response(404)
+
+    settings = Settings(
+        GEMINI_API_KEY="test-key",
+        GEMINI_EMBEDDING_DIMENSION=768,
+        EMBEDDING_BATCH_SIZE=2,
+        MAX_RETRIES=2,
+    )
+    provider = GeminiEmbeddingProvider(settings, transport=httpx.MockTransport(handler))
+    engine = EmbeddingEngine(settings, provider=provider)
+
+    res = engine.embed_documents(["Para one", "Para two", "Para three"], ids=["p1", "p2", "p3"])
+    assert [item.id for item in res.items] == ["p1", "p2", "p3"]
+    assert all(len(item.embedding) == 768 for item in res.items)
+    assert res.total_input_tokens > 0
+    assert res.estimated_cost_usd >= 0
+    assert calls["batch"] == 3  # 1 retry + 2 batches
+
+    q_vec = engine.embed_query("Faith is the substance")
+    assert len(q_vec) == 768
+    assert calls["query"] == 1
+
+
+def test_gemini_embedding_provider_rejects_dimension_mismatch() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"embeddings": [{"values": [0.1] * 384}]})
+
+    settings = Settings(GEMINI_API_KEY="test-key", GEMINI_EMBEDDING_DIMENSION=768)
+    provider = GeminiEmbeddingProvider(settings, transport=httpx.MockTransport(handler))
+    with pytest.raises(EmbeddingError, match="dimension mismatch"):
+        provider.embed_documents(["Para one"], ids=["p1"])

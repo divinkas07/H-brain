@@ -33,8 +33,15 @@ class Settings(BaseSettings):
     SUPABASE_SERVICE_ROLE_KEY: str = Field(default="")
 
     # Embedding
-    EMBEDDING_MODEL: str = Field(default="sentence-transformers/all-MiniLM-L6-v2")
-    EMBEDDING_DIMENSION: int = Field(default=384, ge=1)
+    EMBEDDING_PROVIDER: str = Field(default="gemini")
+    GEMINI_API_KEY: str = Field(default="")
+    GEMINI_EMBEDDING_MODEL: str = Field(default="gemini-embedding-001")
+    GEMINI_EMBEDDING_DIMENSION: int = Field(default=768, ge=1, le=3072)
+    EMBEDDING_BATCH_SIZE: int = Field(default=50, ge=1, le=100)
+    GEMINI_REQUEST_TIMEOUT: int = Field(default=60, ge=5, le=300)
+    GEMINI_MAX_INPUT_CHARS: int = Field(default=8000, ge=256, le=32000)
+    EMBEDDING_MODEL: str = Field(default="gemini-embedding-001")
+    EMBEDDING_DIMENSION: int = Field(default=768, ge=1, le=3072)
 
     # Worker & HTTP
     WORKER_CONCURRENCY: int = Field(default=2, ge=1, le=16)
@@ -104,6 +111,27 @@ class Settings(BaseSettings):
         if not self.SUPABASE_URL or not self.SUPABASE_SERVICE_ROLE_KEY:
             raise ValueError(
                 "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured."
+            )
+
+    @property
+    def active_embedding_model(self) -> str:
+        """Return the active embedding model name for the configured provider."""
+        if self.EMBEDDING_PROVIDER.lower() == "gemini":
+            return self.GEMINI_EMBEDDING_MODEL
+        return self.EMBEDDING_MODEL
+
+    @property
+    def active_embedding_dimension(self) -> int:
+        """Return the active embedding vector dimension for the configured provider."""
+        if self.EMBEDDING_PROVIDER.lower() == "gemini":
+            return self.GEMINI_EMBEDDING_DIMENSION
+        return self.EMBEDDING_DIMENSION
+
+    def validate_gemini_configured(self) -> None:
+        """Ensure Gemini API key is present when Gemini embedding provider is active."""
+        if self.EMBEDDING_PROVIDER.lower() == "gemini" and not self.GEMINI_API_KEY.strip():
+            raise ValueError(
+                "GEMINI_API_KEY must be configured when EMBEDDING_PROVIDER=gemini."
             )
 
 

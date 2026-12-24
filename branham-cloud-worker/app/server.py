@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 from app.config import Settings
 from app.database.sermon_repository import SermonRepository
 from app.orchestrator.ingestion_manager import IngestionManager
+from app.processing.embedding_engine import EmbeddingEngine
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +144,38 @@ def _make_handler(state: WorkerServerState) -> type[BaseHTTPRequestHandler]:
             parsed = urlparse(self.path)
             query = parse_qs(parsed.query)
             body = self._read_json_body()
+
+            if parsed.path == "/search":
+                query_text = str(body.get("query") or query.get("q", [""])[0]).strip()
+                if not query_text:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "query is required."})
+                    return
+                match_count = int(body.get("limit") or query.get("limit", [5])[0])
+                match_threshold = float(body.get("threshold") or query.get("threshold", [0.5])[0])
+                try:
+                    manager, _ = state.manager_factory()
+                    embedder = EmbeddingEngine(state.settings)
+                    query_vec = embedder.embed_query(query_text)
+                    matches = manager._paragraph_repo.search_similar(
+                        query_vec,
+                        match_threshold=match_threshold,
+                        match_count=match_count,
+                        filter_language=body.get("language"),
+                        filter_sermon_code=body.get("sermon_code"),
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "query": query_text,
+                            "model": state.settings.active_embedding_model,
+                            "dimension": state.settings.active_embedding_dimension,
+                            "count": len(matches),
+                            "matches": matches,
+                        },
+                    )
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                return
 
             if parsed.path == "/discover":
                 catalogue_url = body.get("catalogue_url") or (query.get("catalogue_url", [None])[0])
