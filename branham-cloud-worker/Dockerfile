@@ -27,7 +27,7 @@ RUN useradd --create-home --shell /bin/bash worker \
 
 USER worker
 
-EXPOSE 10000
+EXPOSE 80 8000 10000
 
 ENTRYPOINT ["python", "-m", "app.main"]
 CMD ["serve"]

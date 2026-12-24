@@ -114,7 +114,7 @@ def _make_handler(state: WorkerServerState) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
-            if parsed.path == "/health":
+            if parsed.path in ("/health", "/ping"):
                 self._send_json(HTTPStatus.OK, {"status": "ok"})
                 return
 
@@ -176,6 +176,27 @@ def _make_handler(state: WorkerServerState) -> type[BaseHTTPRequestHandler]:
             parsed = urlparse(self.path)
             query = parse_qs(parsed.query)
             body = self._read_json_body()
+
+            if parsed.path == "/embed":
+                texts = body.get("texts")
+                if not isinstance(texts, list) or not texts:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "texts (non-empty list) is required."})
+                    return
+                task_type = str(body.get("task_type") or "RETRIEVAL_DOCUMENT")
+                try:
+                    embedder = EmbeddingEngine(state.settings)
+                    res = embedder.provider.embed_batch([str(t) for t in texts], task_type=task_type)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "model": embedder.provider.model_name,
+                            "dimension": embedder.provider.dimension,
+                            "embeddings": [item.embedding for item in res.items],
+                        },
+                    )
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                return
 
             if parsed.path == "/search":
                 query_text = str(body.get("query") or query.get("q", [""])[0]).strip()

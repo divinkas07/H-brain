@@ -6,14 +6,16 @@ from typing import List, Optional, Sequence
 
 from app.config import Settings
 from app.monitoring.logger import get_logger
-from app.processing.embedding_provider import EmbeddingBatchResult, EmbeddingProvider
+from app.processing.embedding_provider import EmbeddingBatchResult, EmbeddingError, EmbeddingProvider
 from app.processing.gemini_embedding_provider import GeminiEmbeddingProvider
+from app.processing.hybrid_embedding_provider import HybridEmbeddingProvider, RunpodEmbeddingProvider
+from app.processing.local_embedding_provider import LocalEmbeddingProvider
 
 logger = get_logger(__name__)
 
 
 class EmbeddingEngine:
-    """Provider-backed embedding engine (defaults to Google Gemini Embedding API)."""
+    """Provider-backed embedding engine (Gemini, Local, Runpod, or Hybrid)."""
 
     def __init__(
         self,
@@ -28,8 +30,15 @@ class EmbeddingEngine:
         provider_name = settings.EMBEDDING_PROVIDER.lower().strip()
         if provider_name == "gemini":
             return GeminiEmbeddingProvider(settings)
+        if provider_name == "local":
+            return LocalEmbeddingProvider(settings)
+        if provider_name == "runpod":
+            return RunpodEmbeddingProvider(settings)
+        if provider_name == "hybrid":
+            return HybridEmbeddingProvider(settings=settings)
         raise ValueError(
-            f"Unsupported EMBEDDING_PROVIDER={settings.EMBEDDING_PROVIDER!r}. Use 'gemini'."
+            f"Unsupported EMBEDDING_PROVIDER={settings.EMBEDDING_PROVIDER!r}. "
+            "Use 'gemini', 'local', 'runpod', or 'hybrid'."
         )
 
     @property
@@ -60,6 +69,17 @@ class EmbeddingEngine:
         """Asynchronously embed document paragraphs."""
         if isinstance(self._provider, GeminiEmbeddingProvider):
             return await self._provider.aembed_documents(texts, ids=ids)
+        if isinstance(self._provider, HybridEmbeddingProvider) and isinstance(
+            self._provider._primary, GeminiEmbeddingProvider
+        ):
+            try:
+                return await self._provider._primary.aembed_documents(texts, ids=ids)
+            except (EmbeddingError, ValueError) as exc:
+                logger.warning(
+                    "Async Gemini embedding failed, falling back to open-source provider",
+                    extra={"error": str(exc)},
+                )
+                return self._provider._fallback.embed_documents(texts, ids=ids)
         return self._provider.embed_documents(texts, ids=ids)
 
     def embed_query(self, query: str) -> List[float]:
