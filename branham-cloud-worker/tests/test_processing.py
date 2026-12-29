@@ -79,6 +79,8 @@ import json
 import httpx
 from app.processing.embedding_provider import EmbeddingError
 from app.processing.gemini_embedding_provider import GeminiEmbeddingProvider
+from app.processing.cloudflare_embedding_provider import CloudflareEmbeddingProvider
+from app.processing.cloudflare_ai_service import CloudflareAIService
 
 
 def test_gemini_embedding_provider_batch_query_and_retry() -> None:
@@ -134,3 +136,47 @@ def test_gemini_embedding_provider_rejects_dimension_mismatch() -> None:
     provider = GeminiEmbeddingProvider(settings, transport=httpx.MockTransport(handler))
     with pytest.raises(EmbeddingError, match="dimension mismatch"):
         provider.embed_documents(["Para one"], ids=["p1"])
+
+
+def test_cloudflare_embedding_provider_batches_and_validates_gateway_response() -> None:
+    requests: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/embeddings/batch"
+        assert request.headers["Authorization"] == "Bearer gateway-secret"
+        body = json.loads(request.content.decode("utf-8"))
+        requests.append(body)
+        return httpx.Response(200, json={"embeddings": [[0.25] * 768 for _ in body["texts"]], "input_tokens": 12})
+
+    settings = Settings(
+        CLOUDFLARE_AI_GATEWAY_URL="https://gateway.example",
+        CLOUDFLARE_AI_GATEWAY_SECRET="gateway-secret",
+        EMBEDDING_BATCH_SIZE=2,
+    )
+    provider = CloudflareEmbeddingProvider(settings, transport=httpx.MockTransport(handler))
+    result = provider.embed_documents(["one", "two", "three"], ids=["p1", "p2", "p3"])
+    assert [item.id for item in result.items] == ["p1", "p2", "p3"]
+    assert [item.index for item in result.items] == [0, 1, 2]
+    assert all(len(item.embedding) == 768 for item in result.items)
+    assert result.total_input_tokens == 24
+    assert [len(request["texts"]) for request in requests] == [2, 1]
+
+
+def test_cloudflare_ai_service_generate_and_rerank() -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path.endswith("/generate"):
+            return httpx.Response(200, json={"answer": "Grounded answer", "citations": [], "supported": True})
+        return httpx.Response(200, json={"results": [{"index": 0, "score": 0.9}]})
+
+    service = CloudflareAIService(Settings(
+        CLOUDFLARE_AI_GATEWAY_URL="https://gateway.example",
+        CLOUDFLARE_AI_GATEWAY_SECRET="gateway-secret",
+    ), transport=httpx.MockTransport(handler))
+    generated = service.generate("Question", [{"text": "Passage"}])
+    reranked = service.rerank("Question", [{"text": "Passage"}])
+    assert generated["answer"] == "Grounded answer"
+    assert reranked == [{"index": 0, "score": 0.9}]
+    assert paths == ["/api/generate", "/api/rerank"]

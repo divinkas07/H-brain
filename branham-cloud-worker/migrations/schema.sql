@@ -66,7 +66,9 @@ create table if not exists public.sermon_paragraphs (
   page_number integer not null check (page_number >= 1),
   paragraph_number integer not null check (paragraph_number >= 1),
   paragraph_text text not null,
-  embedding extensions.vector(768) not null,
+  embedding extensions.vector(768),
+  embedding_768 extensions.vector(768) not null,
+  embedding_model text not null default '@cf/baai/bge-base-en-v1.5',
   created_at timestamptz not null default now(),
   unique (sermon_id, page_number, paragraph_number)
 );
@@ -76,9 +78,9 @@ create index if not exists sermon_paragraphs_sermon_id_idx
   on public.sermon_paragraphs (sermon_id);
 
 -- HNSW index for cosine similarity search
-create index if not exists sermon_paragraphs_embedding_hnsw_idx
+create index if not exists sermon_paragraphs_embedding_768_hnsw_idx
   on public.sermon_paragraphs
-  using hnsw (embedding extensions.vector_cosine_ops);
+  using hnsw (embedding_768 extensions.vector_cosine_ops);
 
 -- 5. Row Level Security (RLS)
 -- Note: service_role bypasses RLS. Frontend clients using anon/authenticated
@@ -101,12 +103,13 @@ create policy "Allow public read access on sermon_paragraphs"
   using (true);
 
 -- 6. Semantic search RPC
-create or replace function public.match_sermon_paragraphs(
+create or replace function public.match_sermon_paragraphs_768(
   query_embedding extensions.vector(768),
   match_threshold float default 0.5,
   match_count int default 10,
   filter_language text default null,
-  filter_sermon_code text default null
+  filter_sermon_code text default null,
+  filter_embedding_model text default null
 )
 returns table (
   id bigint,
@@ -140,13 +143,15 @@ begin
     sp.paragraph_number,
     sp.paragraph_text,
     s.language,
-    1 - (sp.embedding <=> query_embedding) as similarity
+    1 - (sp.embedding_768 <=> query_embedding) as similarity
   from public.sermon_paragraphs sp
   inner join public.sermons s on s.id = sp.sermon_id
   where (filter_language is null or s.language = filter_language)
     and (filter_sermon_code is null or s.sermon_code = filter_sermon_code)
-    and 1 - (sp.embedding <=> query_embedding) > match_threshold
-  order by sp.embedding <=> query_embedding
+    and (filter_embedding_model is null or sp.embedding_model = filter_embedding_model)
+    and sp.embedding_768 is not null
+    and 1 - (sp.embedding_768 <=> query_embedding) > match_threshold
+  order by sp.embedding_768 <=> query_embedding
   limit greatest(1, least(match_count, 100));
 end;
 $$;

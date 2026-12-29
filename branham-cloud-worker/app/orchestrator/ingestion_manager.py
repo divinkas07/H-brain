@@ -161,6 +161,22 @@ class IngestionManager:
         await self._process_sermon_row(row, force_reindex=True, transport=transport)
         return self.metrics
 
+    async def reindex_completed(
+        self,
+        limit: Optional[int] = None,
+        transport: Optional[httpx.AsyncBaseTransport] = None,
+    ) -> PipelineMetrics:
+        """Re-embed completed sermons in place for a safe model migration."""
+        if not self._settings.SOURCE_PERMISSION_CONFIRMED:
+            raise PermissionDeniedError(
+                "SOURCE_PERMISSION_CONFIRMED is false. Confirm source usage rights before reindexing."
+            )
+        rows = self._sermon_repo.list_by_statuses(["completed"], limit=limit)
+        self._embedder.load_model()
+        for row in rows:
+            await self._process_sermon_row(row, force_reindex=True, transport=transport)
+        return self.metrics
+
     async def _process_sermon_row(
         self,
         row: Dict[str, Any],
@@ -223,8 +239,8 @@ class IngestionManager:
                     )
                     return
 
-                if force_reindex:
-                    self._paragraph_repo.delete_for_sermon(sermon_id)
+                # Upsert by sermon/page/paragraph preserves paragraph row IDs while
+                # replacing vectors during a model migration.
 
                 batch_size = max(1, self._settings.EMBEDDING_BATCH_SIZE)
                 total_records = 0
@@ -258,6 +274,7 @@ class IngestionManager:
                             paragraph_number=para.paragraph_number,
                             paragraph_text=para.paragraph_text,
                             embedding=vec,
+                            embedding_model=self._embedder.provider.model_name,
                         )
                         for para, vec in zip(para_batch, vectors)
                     ]

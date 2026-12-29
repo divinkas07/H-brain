@@ -7,6 +7,7 @@ from typing import List, Optional, Sequence
 from app.config import Settings
 from app.monitoring.logger import get_logger
 from app.processing.embedding_provider import EmbeddingBatchResult, EmbeddingError, EmbeddingProvider
+from app.processing.cloudflare_embedding_provider import CloudflareEmbeddingProvider
 from app.processing.gemini_embedding_provider import GeminiEmbeddingProvider
 from app.processing.hybrid_embedding_provider import HybridEmbeddingProvider, RunpodEmbeddingProvider
 from app.processing.local_embedding_provider import LocalEmbeddingProvider
@@ -15,19 +16,28 @@ logger = get_logger(__name__)
 
 
 class EmbeddingEngine:
-    """Provider-backed embedding engine (Gemini, Local, Runpod, or Hybrid)."""
+    """Provider-backed embedding engine (Cloudflare, Gemini, Local, Runpod, or Hybrid)."""
 
     def __init__(
         self,
         settings: Settings,
         provider: Optional[EmbeddingProvider] = None,
+        model: Optional[object] = None,
     ) -> None:
         self._settings = settings
-        self._provider = provider or self._build_provider(settings)
+        self._uses_settings_provider = provider is None and model is None
+        if provider is not None:
+            self._provider = provider
+        elif model is not None:
+            self._provider = LocalEmbeddingProvider(settings, model=model)
+        else:
+            self._provider = self._build_provider(settings)
 
     @staticmethod
     def _build_provider(settings: Settings) -> EmbeddingProvider:
         provider_name = settings.EMBEDDING_PROVIDER.lower().strip()
+        if provider_name == "cloudflare":
+            return CloudflareEmbeddingProvider(settings)
         if provider_name == "gemini":
             return GeminiEmbeddingProvider(settings)
         if provider_name == "local":
@@ -38,7 +48,7 @@ class EmbeddingEngine:
             return HybridEmbeddingProvider(settings=settings)
         raise ValueError(
             f"Unsupported EMBEDDING_PROVIDER={settings.EMBEDDING_PROVIDER!r}. "
-            "Use 'gemini', 'local', 'runpod', or 'hybrid'."
+            "Use 'cloudflare', 'gemini', 'local', 'runpod', or 'hybrid'."
         )
 
     @property
@@ -47,8 +57,12 @@ class EmbeddingEngine:
 
     def load_model(self) -> EmbeddingProvider:
         """Validate provider configuration (no local model download required)."""
+        if not self._uses_settings_provider:
+            return self._provider
         if self._settings.EMBEDDING_PROVIDER.lower().strip() == "gemini":
             self._settings.validate_gemini_configured()
+        elif self._settings.EMBEDDING_PROVIDER.lower().strip() == "cloudflare":
+            self._settings.validate_cloudflare_gateway_configured()
         return self._provider
 
     def embed_documents(
@@ -68,6 +82,8 @@ class EmbeddingEngine:
     ) -> EmbeddingBatchResult:
         """Asynchronously embed document paragraphs."""
         if isinstance(self._provider, GeminiEmbeddingProvider):
+            return await self._provider.aembed_documents(texts, ids=ids)
+        if isinstance(self._provider, CloudflareEmbeddingProvider):
             return await self._provider.aembed_documents(texts, ids=ids)
         if isinstance(self._provider, HybridEmbeddingProvider) and isinstance(
             self._provider._primary, GeminiEmbeddingProvider

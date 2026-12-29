@@ -99,6 +99,18 @@ def reindex(sermon_code: str) -> None:
     click.echo(json.dumps(metrics.to_dict(), indent=2))
 
 
+@cli.command("reindex-completed")
+@click.option("--limit", type=int, default=None, help="Max completed sermons to re-embed.")
+def reindex_completed(limit: Optional[int]) -> None:
+    """Re-embed completed sermons without replacing their paragraph records."""
+    manager, _ = _build_manager()
+    try:
+        metrics = asyncio.run(manager.reindex_completed(limit=limit))
+    except PermissionDeniedError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(metrics.to_dict(), indent=2))
+
+
 @cli.command()
 @click.option("--query", "-q", required=True, help="Search query text.")
 @click.option("--limit", type=int, default=5, show_default=True, help="Max results.")
@@ -115,6 +127,7 @@ def search(query: str, limit: int, threshold: float) -> None:
         query_vec,
         match_threshold=threshold,
         match_count=limit,
+        embedding_model=settings.active_embedding_model,
     )
     click.echo(json.dumps({"query": query, "count": len(matches), "matches": matches}, indent=2))
 

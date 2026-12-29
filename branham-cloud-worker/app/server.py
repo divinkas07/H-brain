@@ -31,20 +31,34 @@ class WorkerServerState:
         self._lock = threading.Lock()
         self.running_job: Optional[str] = None
         self.last_job: Optional[dict[str, Any]] = None
+        self._jobs: dict[str, dict[str, Any]] = {}
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             return {
                 "running_job": self.running_job,
                 "last_job": self.last_job,
+                "jobs": self._jobs,
             }
 
-    def start_job(self, job_name: str, runner: Callable[[IngestionManager], Any]) -> bool:
+    def get_job(self, job_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            return self._jobs.get(job_id)
+
+    def start_job(self, job_name: str, runner: Callable[[IngestionManager], Any], *, job_id: Optional[str] = None) -> bool:
         """Start a background job if none is currently running."""
         with self._lock:
+            if job_id and job_id in self._jobs:
+                return False
             if self.running_job is not None:
                 return False
             self.running_job = job_name
+            if job_id:
+                self._jobs[job_id] = {"job_id": job_id, "status": "processing", "job": job_name}
+                if len(self._jobs) > 100:
+                    oldest = next(iter(self._jobs))
+                    if oldest != job_id:
+                        self._jobs.pop(oldest, None)
 
         def _worker() -> None:
             started_at = datetime.now(timezone.utc).isoformat()
@@ -52,6 +66,8 @@ class WorkerServerState:
                 "job": job_name,
                 "started_at": started_at,
             }
+            if job_id:
+                result_payload["job_id"] = job_id
             try:
                 manager, _ = self.manager_factory()
                 output = runner(manager)
@@ -68,6 +84,8 @@ class WorkerServerState:
                 with self._lock:
                     self.last_job = result_payload
                     self.running_job = None
+                    if job_id:
+                        self._jobs[job_id] = result_payload
 
         thread = threading.Thread(target=_worker, name=f"worker-{job_name}", daemon=True)
         thread.start()
@@ -89,10 +107,10 @@ def _make_handler(state: WorkerServerState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(body)
 
-        def _is_authorized(self) -> bool:
+        def _is_authorized(self, *, require_configured: bool = False) -> bool:
             api_key = state.settings.WORKER_API_KEY.strip()
             if not api_key:
-                return True
+                return not require_configured
             auth_header = self.headers.get("Authorization", "")
             x_api_key = self.headers.get("X-API-Key", "")
             if x_api_key == api_key:
@@ -126,6 +144,10 @@ def _make_handler(state: WorkerServerState) -> type[BaseHTTPRequestHandler]:
                     "embedding_dimension": state.settings.active_embedding_dimension,
                     "embedding_batch_size": state.settings.EMBEDDING_BATCH_SIZE,
                     "gemini_api_key_configured": bool(state.settings.GEMINI_API_KEY.strip()),
+                    "cloudflare_gateway_configured": bool(
+                        state.settings.CLOUDFLARE_AI_GATEWAY_URL.strip()
+                        and state.settings.CLOUDFLARE_AI_GATEWAY_SECRET.strip()
+                    ),
                     "source_permission_confirmed": state.settings.SOURCE_PERMISSION_CONFIRMED,
                     "worker_concurrency": state.settings.WORKER_CONCURRENCY,
                     "max_retries": state.settings.MAX_RETRIES,
@@ -154,6 +176,18 @@ def _make_handler(state: WorkerServerState) -> type[BaseHTTPRequestHandler]:
                     )
                 return
 
+            if parsed.path.startswith("/ingestion/jobs/"):
+                if not state.settings.WORKER_API_KEY.strip():
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "WORKER_API_KEY must be configured for queue status."})
+                    return
+                if not self._is_authorized(require_configured=True):
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+                job_id = parsed.path.rsplit("/", 1)[-1]
+                job = state.get_job(job_id)
+                self._send_json(HTTPStatus.OK if job else HTTPStatus.NOT_FOUND, job or {"error": "job not found"})
+                return
+
             if parsed.path == "/sermons":
                 query = parse_qs(parsed.query)
                 status_filter = query.get("status", [None])[0]
@@ -169,13 +203,39 @@ def _make_handler(state: WorkerServerState) -> type[BaseHTTPRequestHandler]:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
         def do_POST(self) -> None:  # noqa: N802
-            if not self._is_authorized():
+            parsed = urlparse(self.path)
+            if parsed.path == "/ingestion/jobs" and not state.settings.WORKER_API_KEY.strip():
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "WORKER_API_KEY must be configured for queue callbacks."})
+                return
+            if not self._is_authorized(require_configured=parsed.path == "/ingestion/jobs"):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
                 return
 
-            parsed = urlparse(self.path)
             query = parse_qs(parsed.query)
             body = self._read_json_body()
+
+            if parsed.path == "/ingestion/jobs":
+                job_id = str(body.get("job_id") or "").strip()
+                sermon_code = str(body.get("sermon_code") or "").strip().upper()
+                sermon_id = body.get("sermon_id")
+                paragraph_ids = body.get("paragraph_ids")
+                if not job_id or len(job_id) > 128 or not sermon_code or len(sermon_code) > 32 or not isinstance(sermon_id, int) or not isinstance(paragraph_ids, list) or len(paragraph_ids) > 1000:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "job_id, sermon_id, sermon_code and paragraph_ids are required."})
+                    return
+                existing = state.get_job(job_id)
+                if existing:
+                    self._send_json(HTTPStatus.OK, existing)
+                    return
+                started = state.start_job(
+                    f"queue-reindex:{sermon_code}",
+                    lambda manager: asyncio.run(manager.reindex_sermon(sermon_code=sermon_code)),
+                    job_id=job_id,
+                )
+                if not started:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "Worker is busy; retry this idempotent job."})
+                    return
+                self._send_json(HTTPStatus.ACCEPTED, {"job_id": job_id, "processing_status": "processing"})
+                return
 
             if parsed.path == "/embed":
                 texts = body.get("texts")
@@ -215,6 +275,7 @@ def _make_handler(state: WorkerServerState) -> type[BaseHTTPRequestHandler]:
                         match_count=match_count,
                         filter_language=body.get("language"),
                         filter_sermon_code=body.get("sermon_code"),
+                        embedding_model=state.settings.active_embedding_model,
                     )
                     self._send_json(
                         HTTPStatus.OK,
@@ -271,6 +332,13 @@ def _make_handler(state: WorkerServerState) -> type[BaseHTTPRequestHandler]:
                 started = state.start_job(
                     f"reindex:{sermon_code}",
                     lambda m: asyncio.run(m.reindex_sermon(sermon_code=str(sermon_code))),
+                )
+            elif parsed.path == "/reindex-completed":
+                limit_raw = body.get("limit") if "limit" in body else query.get("limit", [None])[0]
+                limit = int(limit_raw) if limit_raw is not None else None
+                started = state.start_job(
+                    "reindex-completed",
+                    lambda manager: asyncio.run(manager.reindex_completed(limit=limit)),
                 )
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})

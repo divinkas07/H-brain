@@ -1,7 +1,6 @@
 # Branham Cloud Ingestion Worker
 
-Moteur d'ingestion cloud autonome pour le projet **Branham RAG**.  
-Découvre les sermons depuis le catalogue officiel Voice of God Recordings (`branham.org`), télécharge les PDF par streaming HTTPS dans des fichiers temporaires éphémères, extrait chaque paragraphe avec PyMuPDF, génère des embeddings 384 dimensions (`sentence-transformers/all-MiniLM-L6-v2`) et les enregistre dans **Supabase PostgreSQL + pgvector**.
+Worker d'ingestion cloud du projet **Branham RAG**. Render conserve l'application et le worker d'extraction PDF; les embeddings, la génération et le reranking passent par le gateway Cloudflare Workers AI; Supabase PostgreSQL + pgvector conserve les données et les vecteurs.
 
 ---
 
@@ -18,7 +17,8 @@ branham-cloud-worker/
 │   ├── database/                   # Client Supabase & repositories idempotents
 │   ├── orchestrator/               # File d'attente, reprise, retries, concurrence
 │   └── monitoring/                 # Logs JSON structurés & métriques
-├── migrations/schema.sql           # Tables, index HNSW, RLS et RPC match_sermon_paragraphs
+├── migrations/004_cloudflare_bge_768.sql # Colonne parallèle 768D et RPC dédiée
+├── cloudflare/worker/               # Gateway Workers AI + queue d'ingestion
 └── tests/                          # Suite pytest complète (PDF synthétiques & mocks)
 ```
 
@@ -42,13 +42,14 @@ cp .env.example .env
 
 1. Créez un projet Supabase.
 2. Ouvrez **SQL Editor** dans le dashboard Supabase (ou utilisez `psql`) et exécutez le fichier [`migrations/schema.sql`](migrations/schema.sql).
-   Cela crée :
+   Pour une base existante, inspectez d'abord les tables et exécutez la migration `004_cloudflare_bge_768.sql`. Elle conserve la colonne/vectorisation historique et crée `embedding_768` vide : il faut réindexer avant que la recherche 768D retourne des résultats. N'utilisez pas la migration 003 pour convertir de vieux vecteurs, car un changement de dimension ne re-génère pas les embeddings.
+   Le schéma neuf (`schema.sql`) crée :
    - L'extension `vector` (`pgvector`)
-   - Les tables `public.sermons` et `public.sermon_paragraphs` (`vector(384)`)
+   - Les tables `public.sermons` et `public.sermon_paragraphs` (BGE `vector(768)`)
    - La contrainte unique `(sermon_id, page_number, paragraph_number)`
    - L'index HNSW (`vector_cosine_ops`) et l'index sur la clé étrangère `sermon_id`
    - Les politiques RLS (lecture publique `SELECT`, écriture réservée au backend `service_role`)
-   - La fonction RPC `public.match_sermon_paragraphs(...)`
+   - La fonction RPC `public.match_sermon_paragraphs_768(...)` (schéma neuf)
 
 ---
 
@@ -59,8 +60,11 @@ Renseignez `.env` (ne jamais commiter `.env`, et **ne jamais exposer `SUPABASE_S
 ```env
 SUPABASE_URL=https://votre-projet.supabase.co
 SUPABASE_SERVICE_ROLE_KEY=eyJ...
-EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
-EMBEDDING_DIMENSION=384
+EMBEDDING_PROVIDER=cloudflare
+CLOUDFLARE_AI_GATEWAY_URL=https://branham-ai-gateway.<account>.workers.dev
+CLOUDFLARE_AI_GATEWAY_SECRET=<same-secret-configured-with-wrangler-secret>
+CLOUDFLARE_EMBEDDING_MODEL=@cf/baai/bge-base-en-v1.5
+CLOUDFLARE_EMBEDDING_DIMENSION=768
 WORKER_CONCURRENCY=2
 MAX_RETRIES=3
 REQUEST_TIMEOUT=60
@@ -70,6 +74,10 @@ SOURCE_PERMISSION_CONFIRMED=false
 ```
 
 > **Protection légale :** Tant que `SOURCE_PERMISSION_CONFIRMED=false`, le worker découvre les sermons mais bloque toute ingestion massive (`permission_required`). Passez à `true` uniquement après validation explicite des droits d'utilisation.
+
+Les autres providers (`gemini`, `local`, `runpod`, `hybrid`) restent configurables. Le gateway exige `GATEWAY_SHARED_SECRET` via `wrangler secret put`; aucun token Cloudflare ne doit être configuré dans Render ou exposé au navigateur. Le modèle de génération par défaut est `@cf/meta/llama-3.3-70b-instruct-fp8-fast` (24k tokens de contexte); mesurez qualité/latence/coût avec vos vrais prompts avant de figer ce choix. Le reranker `@cf/baai/bge-reranker-base` est optionnel et appelé explicitement.
+
+Déploiement du gateway depuis `cloudflare/worker/` : configurez `GATEWAY_SHARED_SECRET` et `INGESTION_CALLBACK_SECRET` avec `npx wrangler secret put`, et `INGESTION_CALLBACK_URL` vers `<URL_RENDER>/ingestion/jobs`. `INGESTION_CALLBACK_SECRET` doit être identique au `WORKER_API_KEY` de Render. Puis lancez `npm install && npx wrangler deploy`. La Queue transporte uniquement les métadonnées `job_id`, `sermon_id`, `sermon_code`, `paragraph_ids` et le statut; elle n'accepte pas de PDF. Configurez aussi `SUPABASE_URL` et `SUPABASE_SERVICE_ROLE_KEY` sur Render.
 
 ---
 
@@ -93,6 +101,9 @@ python -m app.main retry-failed
 
 # 6. Réindexer un sermon précis
 python -m app.main reindex --sermon-code 63-0120M
+
+# 7. Migrer les sermons terminés vers le modèle actif (progressivement)
+python -m app.main reindex-completed
 ```
 
 ---

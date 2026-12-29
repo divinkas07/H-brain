@@ -33,7 +33,14 @@ class Settings(BaseSettings):
     SUPABASE_SERVICE_ROLE_KEY: str = Field(default="")
 
     # Embedding
-    EMBEDDING_PROVIDER: str = Field(default="gemini")
+    EMBEDDING_PROVIDER: str = Field(default="cloudflare")
+    CLOUDFLARE_AI_GATEWAY_URL: str = Field(default="")
+    CLOUDFLARE_AI_GATEWAY_SECRET: str = Field(default="")
+    CLOUDFLARE_EMBEDDING_MODEL: str = Field(default="@cf/baai/bge-base-en-v1.5")
+    CLOUDFLARE_EMBEDDING_DIMENSION: int = Field(default=768, ge=1, le=3072)
+    CLOUDFLARE_REQUEST_TIMEOUT: int = Field(default=60, ge=5, le=300)
+    CLOUDFLARE_GENERATION_MODEL: str = Field(default="@cf/meta/llama-3.3-70b-instruct-fp8-fast")
+    CLOUDFLARE_RERANKER_MODEL: str = Field(default="@cf/baai/bge-reranker-base")
     GEMINI_API_KEY: str = Field(default="")
     GEMINI_EMBEDDING_MODEL: str = Field(default="gemini-embedding-001")
     GEMINI_EMBEDDING_DIMENSION: int = Field(default=768, ge=1, le=3072)
@@ -121,6 +128,8 @@ class Settings(BaseSettings):
         """Return the active embedding model name for the configured provider."""
         if self.EMBEDDING_PROVIDER.lower() == "gemini":
             return self.GEMINI_EMBEDDING_MODEL
+        if self.EMBEDDING_PROVIDER.lower() == "cloudflare":
+            return self.CLOUDFLARE_EMBEDDING_MODEL
         return self.EMBEDDING_MODEL
 
     @property
@@ -128,6 +137,8 @@ class Settings(BaseSettings):
         """Return the active embedding vector dimension for the configured provider."""
         if self.EMBEDDING_PROVIDER.lower() == "gemini":
             return self.GEMINI_EMBEDDING_DIMENSION
+        if self.EMBEDDING_PROVIDER.lower() == "cloudflare":
+            return self.CLOUDFLARE_EMBEDDING_DIMENSION
         return self.EMBEDDING_DIMENSION
 
     def validate_gemini_configured(self) -> None:
@@ -135,6 +146,12 @@ class Settings(BaseSettings):
         if self.EMBEDDING_PROVIDER.lower() == "gemini" and not self.GEMINI_API_KEY.strip():
             raise ValueError(
                 "GEMINI_API_KEY must be configured when EMBEDDING_PROVIDER=gemini."
+            )
+
+    def validate_cloudflare_gateway_configured(self) -> None:
+        if not self.CLOUDFLARE_AI_GATEWAY_URL.strip() or not self.CLOUDFLARE_AI_GATEWAY_SECRET.strip():
+            raise ValueError(
+                "CLOUDFLARE_AI_GATEWAY_URL and CLOUDFLARE_AI_GATEWAY_SECRET must be configured."
             )
 
 

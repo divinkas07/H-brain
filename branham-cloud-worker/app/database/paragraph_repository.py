@@ -17,16 +17,24 @@ class ParagraphRecord:
     paragraph_number: int
     paragraph_text: str
     embedding: List[float]
+    embedding_model: str = "@cf/baai/bge-base-en-v1.5"
 
     def to_row(self) -> Dict[str, Any]:
         """Convert to Supabase/PostgREST insert dictionary."""
-        return {
+        row = {
             "sermon_id": self.sermon_id,
             "page_number": self.page_number,
             "paragraph_number": self.paragraph_number,
             "paragraph_text": self.paragraph_text,
-            "embedding": self.embedding,
         }
+        if len(self.embedding) == 768:
+            # Keep legacy vectors intact while 768D models are reindexed in parallel.
+            row["embedding_768"] = self.embedding
+            row["embedding_model"] = self.embedding_model
+        else:
+            # Preserve compatibility with pre-migration 384D deployments.
+            row["embedding"] = self.embedding
+        return row
 
 
 class ParagraphRepository:
@@ -81,6 +89,7 @@ class ParagraphRepository:
         match_count: int = 10,
         filter_language: Optional[str] = None,
         filter_sermon_code: Optional[str] = None,
+        embedding_model: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Query similar paragraphs via the Supabase match_sermon_paragraphs RPC."""
         params: Dict[str, Any] = {
@@ -89,8 +98,9 @@ class ParagraphRepository:
             "match_count": match_count,
             "filter_language": filter_language,
             "filter_sermon_code": filter_sermon_code,
+            "filter_embedding_model": embedding_model,
         }
         resp = execute_with_retry(
-            lambda: self._client.rpc("match_sermon_paragraphs", params).execute()
+            lambda: self._client.rpc("match_sermon_paragraphs_768", params).execute()
         )
         return list(resp.data or [])
