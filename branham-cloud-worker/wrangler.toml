@@ -1,5 +1,7 @@
+# Canonical Cloudflare Worker config.
+# Set the Cloudflare project Root directory to `branham-cloud-worker`.
 name = "branham-ai-gateway"
-main = "src/index.ts"
+main = "cloudflare/worker/src/index.ts"
 compatibility_date = "2026-12-29"
 
 [ai]
